@@ -129,14 +129,16 @@ fn capture_stack_trace() -> Vec<StackFrame> {
         for symbol in frame.symbols() {
             let method_name = symbol
                 .name()
-                .map(|n| n.to_string())
+                .map(|n| format!("{:#}", n)) // without the hash suffix
                 .unwrap_or_else(|| "<unknown>".to_string());
 
             // Skip internal frames
             if method_name.starts_with("std::")
                 || method_name.starts_with("core::")
                 || method_name.starts_with("backtrace::")
-                || method_name.starts_with("aivory_monitor::capture")
+                || method_name.starts_with("<backtrace::")
+                || method_name.starts_with("aivory_monitor::")
+                || method_name.starts_with("<aivory_monitor::")
             {
                 continue;
             }
@@ -148,7 +150,7 @@ fn capture_stack_trace() -> Vec<StackFrame> {
 
             let is_native = file_path
                 .as_ref()
-                .map(|p| p.contains(".rustup") || p.contains("registry"))
+                .map(|p| p.contains(".rustup") || p.contains("registry") || p.starts_with("/rustc/"))
                 .unwrap_or(true);
 
             frames.push(StackFrame {

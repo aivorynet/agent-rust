@@ -47,7 +47,7 @@ impl Default for Config {
             max_capture_depth: env::var("AIVORY_MAX_DEPTH")
                 .ok()
                 .and_then(|s| s.parse().ok())
-                .unwrap_or(10),
+                .unwrap_or(3),
             max_string_length: env::var("AIVORY_MAX_STRING_LENGTH")
                 .ok()
                 .and_then(|s| s.parse().ok())

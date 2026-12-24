@@ -2,27 +2,77 @@
 
 use crate::capture::ExceptionCapture;
 use crate::config::Config;
-use futures_util::{SinkExt, StreamExt};
-use parking_lot::RwLock;
+use crate::scrub;
+use futures_util::{Sink, SinkExt, StreamExt};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::mpsc;
+use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 use tokio_tungstenite::{connect_async, tungstenite::Message as WsMessage};
+
+/// Messages that wait for the connection. The oldest goes first.
+const MAX_PENDING: usize = 100;
 
 /// Result of a single connection attempt.
 enum ConnectResult {
-    /// Normal disconnect (server closed, network error, etc.) - should reconnect.
-    Disconnected,
-    /// Authentication failed - should NOT reconnect.
-    AuthError,
+    /// Server closed, network error, etc. - should reconnect. True if the backend accepted the agent.
+    Disconnected(bool),
+    /// Authentication failed or shutdown - should NOT reconnect.
+    Stop,
+}
+
+#[derive(Default)]
+struct Shared {
+    /// Queued messages with a sequence number, oldest first.
+    pending: Mutex<(u64, VecDeque<(u64, String)>)>,
+    wake: Notify,
+    stop: Notify,
+    stopped: AtomicBool,
+    connected: AtomicBool,
+}
+
+impl Shared {
+    fn push(&self, json: String) {
+        {
+            let mut pending = self.pending.lock();
+            pending.0 += 1;
+            let seq = pending.0;
+            if pending.1.len() >= MAX_PENDING {
+                pending.1.pop_front();
+            }
+            pending.1.push_back((seq, json));
+        }
+        self.wake.notify_one();
+    }
+
+    fn halt(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        self.stop.notify_one();
+    }
+
+    /// Sends the queue. A message leaves the queue only after it was sent.
+    async fn drain<S: Sink<WsMessage> + Unpin>(&self, write: &mut S) -> bool {
+        loop {
+            let next = self.pending.lock().1.front().cloned();
+            let Some((seq, json)) = next else { return true };
+            let sent = tokio::time::timeout(Duration::from_secs(10), write.send(WsMessage::Text(json))).await;
+            if !matches!(sent, Ok(Ok(()))) {
+                return false;
+            }
+            let mut pending = self.pending.lock();
+            if pending.1.front().map(|m| m.0) == Some(seq) {
+                pending.1.pop_front();
+            }
+        }
+    }
 }
 
 /// WebSocket connection to the AIVory backend.
 pub struct Connection {
-    sender: RwLock<Option<mpsc::UnboundedSender<String>>>,
-    connected: RwLock<bool>,
+    shared: Arc<Shared>,
 }
 
 #[derive(Serialize)]
@@ -41,16 +91,23 @@ struct IncomingMessage {
     payload: serde_json::Value,
 }
 
+fn envelope<T: Serialize>(msg_type: &str, payload: T) -> serde_json::Result<String> {
+    serde_json::to_string(&OutgoingMessage {
+        msg_type: msg_type.to_string(),
+        payload,
+        timestamp: chrono::Utc::now().timestamp_millis(),
+    })
+}
+
 impl Connection {
     /// Creates a new connection.
     pub fn new() -> Self {
         Connection {
-            sender: RwLock::new(None),
-            connected: RwLock::new(false),
+            shared: Arc::new(Shared::default()),
         }
     }
 
-    /// Connects to the backend.
+    /// Connects to the backend. The connection runs as a task of the current tokio runtime.
     pub async fn connect(&self, config: &Config) {
         let url = match url::Url::parse(&config.backend_url) {
             Ok(u) => u,
@@ -61,42 +118,26 @@ impl Connection {
         };
 
         let config = config.clone();
-        let sender_slot = Arc::new(RwLock::new(None::<mpsc::UnboundedSender<String>>));
-        let connected = Arc::new(RwLock::new(false));
-
-        let sender_slot_clone = sender_slot.clone();
-        let connected_clone = connected.clone();
+        let shared = self.shared.clone();
 
         tokio::spawn(async move {
-            let mut reconnect_attempts = 0;
-            let max_reconnect_attempts = 10;
+            let mut reconnect_attempts: u32 = 0;
 
-            loop {
-                // Create a cancellation flag for the heartbeat task
-                let heartbeat_cancel = Arc::new(AtomicBool::new(false));
-
-                let result = Self::connect_once(
-                    &url,
-                    &config,
-                    sender_slot_clone.clone(),
-                    connected_clone.clone(),
-                    heartbeat_cancel.clone(),
-                ).await;
-
-                // Cancel the heartbeat task before reconnecting
-                heartbeat_cancel.store(true, Ordering::SeqCst);
-
-                *connected_clone.write() = false;
-                *sender_slot_clone.write() = None;
+            // No limit: an agent that gives up during an outage stays silent until the next restart.
+            while !shared.stopped.load(Ordering::SeqCst) {
+                let result = tokio::select! {
+                    r = Self::connect_once(&url, &config, &shared) => r,
+                    _ = shared.stop.notified() => break,
+                };
+                shared.connected.store(false, Ordering::SeqCst);
 
                 match result {
-                    Ok(ConnectResult::AuthError) => {
-                        eprintln!("[AIVory Monitor] Authentication failed, stopping reconnect");
+                    Ok(ConnectResult::Stop) => {
+                        shared.halt();
                         break;
                     }
-                    Ok(ConnectResult::Disconnected) => {
-                        reconnect_attempts = 0;
-                    }
+                    Ok(ConnectResult::Disconnected(true)) => reconnect_attempts = 0,
+                    Ok(ConnectResult::Disconnected(false)) => {}
                     Err(e) => {
                         if config.debug {
                             eprintln!("[AIVory Monitor] Connection error: {}", e);
@@ -104,33 +145,26 @@ impl Connection {
                     }
                 }
 
-                reconnect_attempts += 1;
-                if reconnect_attempts > max_reconnect_attempts {
-                    eprintln!("[AIVory Monitor] Max reconnect attempts reached");
-                    break;
-                }
-
-                let delay = Duration::from_secs(2u64.pow(reconnect_attempts.min(6)));
+                reconnect_attempts = reconnect_attempts.saturating_add(1);
+                let delay = Duration::from_secs((1u64 << (reconnect_attempts - 1).min(6)).min(60));
                 if config.debug {
                     eprintln!(
                         "[AIVory Monitor] Reconnecting in {:?} (attempt {})",
                         delay, reconnect_attempts
                     );
                 }
-                tokio::time::sleep(delay).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = shared.stop.notified() => break,
+                }
             }
         });
-
-        // Store references
-        // Note: In a real implementation, we'd need better synchronization
     }
 
     async fn connect_once(
         url: &url::Url,
         config: &Config,
-        sender_slot: Arc<RwLock<Option<mpsc::UnboundedSender<String>>>>,
-        connected: Arc<RwLock<bool>>,
-        heartbeat_cancel: Arc<AtomicBool>,
+        shared: &Shared,
     ) -> Result<ConnectResult, Box<dyn std::error::Error + Send + Sync>> {
         if config.debug {
             println!("[AIVory Monitor] Connecting to {}", url);
@@ -143,83 +177,48 @@ impl Connection {
             println!("[AIVory Monitor] WebSocket connected");
         }
 
-        // Create message channel
-        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-        *sender_slot.write() = Some(tx.clone());
-        *connected.write() = true;
-
         // Send registration
-        let register_msg = OutgoingMessage {
-            msg_type: "register".to_string(),
-            payload: serde_json::json!({
+        let register = envelope(
+            "register",
+            serde_json::json!({
                 "api_key": config.api_key,
                 "agent_id": config.agent_id,
                 "hostname": config.hostname,
                 "environment": config.environment,
-                "agent_version": "1.0.2",
+                "agent_version": env!("CARGO_PKG_VERSION"),
                 "runtime": "rust",
                 "runtime_version": env!("CARGO_PKG_VERSION"),
                 "platform": std::env::consts::OS,
                 "arch": std::env::consts::ARCH,
             }),
-            timestamp: chrono::Utc::now().timestamp_millis(),
-        };
+        )?;
+        write.send(WsMessage::Text(register)).await?;
 
-        let msg_json = serde_json::to_string(&register_msg)?;
-        write.send(WsMessage::Text(msg_json)).await?;
-
-        // Message handling loop
         let debug = config.debug;
+        let mut registered = false;
+        let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
 
-        // Spawn sender task
-        let mut write = write;
-        tokio::spawn(async move {
-            while let Some(msg) = rx.recv().await {
-                if write.send(WsMessage::Text(msg)).await.is_err() {
-                    break;
-                }
-            }
-        });
-
-        // Heartbeat with cancellation
-        let tx_heartbeat = tx.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(30));
-            loop {
-                interval.tick().await;
-                if heartbeat_cancel.load(Ordering::SeqCst) {
-                    break;
-                }
-                let heartbeat = OutgoingMessage {
-                    msg_type: "heartbeat".to_string(),
-                    payload: serde_json::json!({
-                        "timestamp": chrono::Utc::now().timestamp_millis()
-                    }),
-                    timestamp: chrono::Utc::now().timestamp_millis(),
-                };
-                if let Ok(json) = serde_json::to_string(&heartbeat) {
-                    if tx_heartbeat.send(json).is_err() {
-                        break;
-                    }
-                }
-            }
-        });
-
-        // Read messages
-        while let Some(msg) = read.next().await {
-            match msg {
-                Ok(WsMessage::Text(text)) => {
-                    if let Ok(incoming) = serde_json::from_str::<IncomingMessage>(&text) {
+        loop {
+            tokio::select! {
+                msg = read.next() => match msg {
+                    Some(Ok(WsMessage::Text(text))) => {
+                        let Ok(incoming) = serde_json::from_str::<IncomingMessage>(&text) else { continue };
                         if debug {
                             println!("[AIVory Monitor] Received: {}", incoming.msg_type);
                         }
 
                         match incoming.msg_type.as_str() {
                             "registered" => {
+                                registered = true;
+                                shared.connected.store(true, Ordering::SeqCst);
                                 if debug {
                                     println!("[AIVory Monitor] Agent registered");
                                 }
+                                if !shared.drain(&mut write).await {
+                                    break;
+                                }
                             }
+                            "heartbeat_ack" => {}
                             "error" => {
                                 let code = incoming.payload.get("code")
                                     .and_then(|v| v.as_str())
@@ -230,76 +229,91 @@ impl Connection {
                                 eprintln!("[AIVory Monitor] Backend error: {} - {}", code, message);
 
                                 if code == "auth_error" || code == "invalid_api_key" {
-                                    eprintln!("[AIVory Monitor] Authentication failed");
-                                    return Ok(ConnectResult::AuthError);
+                                    eprintln!("[AIVory Monitor] Authentication failed, stopping reconnect");
+                                    return Ok(ConnectResult::Stop);
                                 }
                             }
                             _ => {}
                         }
                     }
-                }
-                Ok(WsMessage::Close(_)) => break,
-                Err(e) => {
-                    if debug {
-                        eprintln!("[AIVory Monitor] WebSocket error: {}", e);
+                    Some(Ok(WsMessage::Close(_))) | None => break,
+                    Some(Err(e)) => {
+                        if debug {
+                            eprintln!("[AIVory Monitor] WebSocket error: {}", e);
+                        }
+                        break;
                     }
-                    break;
+                    Some(Ok(_)) => {}
+                },
+                _ = shared.wake.notified(), if registered => {
+                    if !shared.drain(&mut write).await {
+                        break;
+                    }
                 }
-                _ => {}
+                _ = heartbeat.tick(), if registered => {
+                    let beat = envelope("heartbeat", serde_json::json!({
+                        "timestamp": chrono::Utc::now().timestamp_millis()
+                    }))?;
+                    if write.send(WsMessage::Text(beat)).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
 
-        Ok(ConnectResult::Disconnected)
+        Ok(ConnectResult::Disconnected(registered))
     }
 
     /// Disconnects from the backend.
     pub async fn disconnect(&self) {
-        *self.sender.write() = None;
-        *self.connected.write() = false;
+        self.shared.halt();
+        self.shared.connected.store(false, Ordering::SeqCst);
     }
 
-    /// Sends an exception capture.
-    pub fn send_exception(&self, capture: ExceptionCapture) {
-        let sender = self.sender.read();
-        if let Some(tx) = sender.as_ref() {
-            let msg = OutgoingMessage {
-                msg_type: "exception".to_string(),
-                payload: capture,
-                timestamp: chrono::Utc::now().timestamp_millis(),
-            };
-
-            if let Ok(json) = serde_json::to_string(&msg) {
-                let _ = tx.send(json);
+    /// Waits until each queued message is sent. Returns false when the time is over first.
+    /// It blocks the calling thread, so the connection must run on another thread.
+    pub fn flush(&self, timeout: Duration) -> bool {
+        let end = Instant::now() + timeout;
+        loop {
+            if self.shared.pending.lock().1.is_empty() {
+                return true;
             }
+            if self.shared.stopped.load(Ordering::SeqCst) || Instant::now() >= end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.shared.stopped.load(Ordering::SeqCst)
+    }
+
+    /// Sends an exception capture. It waits in the queue while there is no connection.
+    pub fn send_exception(&self, mut capture: ExceptionCapture) {
+        scrub::scrub(&mut capture);
+        if let Ok(json) = envelope("exception", capture) {
+            self.shared.push(json);
         }
     }
 
     /// Sends a breakpoint hit event.
     pub fn send_breakpoint_hit(&self, breakpoint_id: &str, agent_id: &str, data: serde_json::Value) {
-        let sender = self.sender.read();
-        if let Some(tx) = sender.as_ref() {
-            let mut payload = match data {
-                serde_json::Value::Object(map) => map,
-                _ => serde_json::Map::new(),
-            };
-            payload.insert("breakpoint_id".to_string(), serde_json::Value::String(breakpoint_id.to_string()));
-            payload.insert("agent_id".to_string(), serde_json::Value::String(agent_id.to_string()));
+        let mut payload = match scrub::scrub_value(data) {
+            serde_json::Value::Object(map) => map,
+            _ => serde_json::Map::new(),
+        };
+        payload.insert("breakpoint_id".to_string(), serde_json::Value::String(breakpoint_id.to_string()));
+        payload.insert("agent_id".to_string(), serde_json::Value::String(agent_id.to_string()));
 
-            let msg = OutgoingMessage {
-                msg_type: "breakpoint_hit".to_string(),
-                payload: serde_json::Value::Object(payload),
-                timestamp: chrono::Utc::now().timestamp_millis(),
-            };
-
-            if let Ok(json) = serde_json::to_string(&msg) {
-                let _ = tx.send(json);
-            }
+        if let Ok(json) = envelope("breakpoint_hit", serde_json::Value::Object(payload)) {
+            self.shared.push(json);
         }
     }
 
-    /// Returns true if connected.
+    /// Returns true if connected and registered.
     pub fn is_connected(&self) -> bool {
-        *self.connected.read()
+        self.shared.connected.load(Ordering::SeqCst)
     }
 }
 

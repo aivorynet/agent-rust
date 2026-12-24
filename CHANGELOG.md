@@ -4,6 +4,22 @@ All notable changes to the AIVory Monitor Rust Agent will be documented in this 
 
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - 2026-12-23
+
+### Added
+- `flush(timeout)` and `FLUSH_TIMEOUT` (3 s)
+- Secrets (by name and by text pattern) are replaced with `[hidden]` before the send
+
+### Changed
+- No limit on reconnect attempts; exponential backoff up to 60 s. Only a rejected key or `shutdown()` stops it
+- Default capture depth is 3
+
+### Fixed
+- `init()` dropped its runtime at once, and no event was ever sent
+- Events captured without a connection now wait in a queue (max 100) and are sent after `registered`
+- A panic is sent before the process ends; the previous panic hook is called
+- The top stack frame is the caller, not the agent
+
 ## [1.0.1] - 2026-02-27
 
 ### Changed

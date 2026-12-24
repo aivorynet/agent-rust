@@ -22,6 +22,7 @@
 pub mod config;
 pub mod capture;
 pub mod transport;
+mod scrub;
 
 pub use config::Config;
 pub use capture::{CaptureError, ExceptionCapture};
@@ -30,9 +31,14 @@ use once_cell::sync::OnceCell;
 use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::panic;
-use std::sync::Arc;
+use std::sync::{Arc, Once};
+use std::time::Duration;
 
 static AGENT: OnceCell<Arc<Agent>> = OnceCell::new();
+static PANIC_HOOK: Once = Once::new();
+
+/// The default time for [`flush`].
+pub const FLUSH_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The main AIVory Monitor agent.
 pub struct Agent {
@@ -66,7 +72,7 @@ impl Agent {
         // Connect to backend
         self.connection.connect(&self.config).await;
 
-        println!("[AIVory Monitor] Agent v1.0.0 initialized");
+        println!("[AIVory Monitor] Agent v{} initialized", env!("CARGO_PKG_VERSION"));
         println!("[AIVory Monitor] Environment: {}", self.config.environment);
     }
 
@@ -74,6 +80,12 @@ impl Agent {
     pub async fn stop(&self) {
         self.connection.disconnect().await;
         println!("[AIVory Monitor] Agent stopped");
+    }
+
+    /// Waits until each captured event is sent. Returns false when the time is over first.
+    /// It blocks the calling thread.
+    pub fn flush(&self, timeout: Duration) -> bool {
+        self.connection.flush(timeout)
     }
 
     /// Captures an error.
@@ -135,28 +147,33 @@ impl Agent {
     fn install_panic_hook(&self) {
         let config = self.config.clone();
 
-        panic::set_hook(Box::new(move |panic_info| {
-            if let Some(agent) = AGENT.get() {
-                // Create an error from panic info
-                let message = if let Some(s) = panic_info.payload().downcast_ref::<&str>() {
-                    s.to_string()
-                } else if let Some(s) = panic_info.payload().downcast_ref::<String>() {
-                    s.clone()
-                } else {
-                    "panic occurred".to_string()
-                };
+        PANIC_HOOK.call_once(move || {
+            // The hook of the host program (or the default one) still prints the panic.
+            let previous = panic::take_hook();
+            panic::set_hook(Box::new(move |panic_info| {
+                if let Some(agent) = AGENT.get() {
+                    // Create an error from panic info
+                    let message = if let Some(s) = panic_info.payload().downcast_ref::<&str>() {
+                        s.to_string()
+                    } else if let Some(s) = panic_info.payload().downcast_ref::<String>() {
+                        s.clone()
+                    } else {
+                        "panic occurred".to_string()
+                    };
 
-                let location = panic_info.location().map(|loc| {
-                    format!("{}:{}:{}", loc.file(), loc.line(), loc.column())
-                });
+                    let location = panic_info.location().map(|loc| {
+                        format!("{}:{}:{}", loc.file(), loc.line(), loc.column())
+                    });
 
-                let exc = capture::capture_panic(&message, location, &config);
-                agent.connection.send_exception(exc);
-            }
+                    let exc = capture::capture_panic(&message, location, &config);
+                    agent.connection.send_exception(exc);
+                    // The process can end right after this hook.
+                    agent.connection.flush(FLUSH_TIMEOUT);
+                }
 
-            // Print default panic message
-            eprintln!("{}", panic_info);
-        }));
+                previous(panic_info);
+            }));
+        });
     }
 }
 
@@ -169,13 +186,31 @@ pub fn init(config: Config) {
         return;
     }
 
+    if agent.config.api_key.is_empty() {
+        eprintln!("[AIVory Monitor] API key is required");
+        return;
+    }
+
+    // Install the hook now, so a panic right after init() is captured.
+    agent.install_panic_hook();
+
     // Start in background
     std::thread::spawn(move || {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             agent.start().await;
+            // The connection task ends when this runtime is dropped.
+            while !agent.connection.is_stopped() {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
         });
     });
+}
+
+/// Waits until each captured event of the global agent is sent, at most for `timeout`
+/// ([`FLUSH_TIMEOUT`] is 3 seconds). Returns false when the time is over first.
+pub fn flush(timeout: Duration) -> bool {
+    AGENT.get().map_or(true, |agent| agent.flush(timeout))
 }
 
 /// Captures an error using the global agent.
@@ -212,6 +247,7 @@ pub fn set_user(id: Option<&str>, email: Option<&str>, username: Option<&str>) {
 /// Shuts down the global agent.
 pub fn shutdown() {
     if let Some(agent) = AGENT.get() {
+        agent.flush(FLUSH_TIMEOUT);
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             agent.stop().await;
