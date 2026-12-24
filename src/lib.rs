@@ -210,7 +210,10 @@ pub fn init(config: Config) {
 /// Waits until each captured event of the global agent is sent, at most for `timeout`
 /// ([`FLUSH_TIMEOUT`] is 3 seconds). Returns false when the time is over first.
 pub fn flush(timeout: Duration) -> bool {
-    AGENT.get().map_or(true, |agent| agent.flush(timeout))
+    match AGENT.get() {
+        Some(agent) => agent.flush(timeout),
+        None => true,
+    }
 }
 
 /// Captures an error using the global agent.
